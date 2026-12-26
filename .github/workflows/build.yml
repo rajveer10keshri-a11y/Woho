@@ -1,0 +1,42 @@
+name: Build VR APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Make project
+        run: |
+          mkdir -p app/src/main/java/com/handvr/browser
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'VRBrowser'
+          include ':app'
+          END
+          cat > app/build.gradle <<'END'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.handvr.browser'
+              compileSdk 35
+              defaultConfig { applicationId 'com.handvr.browser'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
+          }
+          END
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <application android:label="VR Browser" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
