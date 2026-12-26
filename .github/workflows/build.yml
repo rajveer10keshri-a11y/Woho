@@ -1,42 +1,323 @@
-name: Build VR APK
-on:
-  workflow_dispatch:
-  push:
-    paths: ['.github/workflows/build.yml']
+name: Build APK
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
+        with:
+          distribution: temurin
+          java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '8.9'}
-      - name: Make project
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
         run: |
-          mkdir -p app/src/main/java/com/handvr/browser
-          cat > settings.gradle <<'END'
+          mkdir -p app/src/main/java/com/hand/mouse app/src/main/assets
+          curl -fL -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+
+          cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          rootProject.name = 'VRBrowser'
           include ':app'
-          END
-          cat > app/build.gradle <<'END'
-          plugins { id 'com.android.application' version '8.7.3' }
-          android {
-              namespace 'com.handvr.browser'
-              compileSdk 35
-              defaultConfig { applicationId 'com.handvr.browser'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
           }
-          END
-          cat > app/src/main/AndroidManifest.xml <<'END'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+          android {
+            namespace 'com.hand.mouse'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.hand.mouse'
+              minSdk 28
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+            implementation 'androidx.core:core-ktx:1.13.1'
+            implementation 'androidx.activity:activity-ktx:1.9.0'
+            implementation 'androidx.camera:camera-camera2:1.3.4'
+            implementation 'androidx.camera:camera-lifecycle:1.3.4'
+            implementation 'androidx.camera:camera-view:1.3.4'
+            implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.CAMERA"/>
-            <application android:label="VR Browser" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
-              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+            <application android:label="Hand Mouse" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
                   android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/hand/mouse/MainActivity.kt <<'EOF'
+          package com.hand.mouse
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.AlertDialog
+          import android.bluetooth.*
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
+          import android.os.*
+          import android.view.WindowManager
+          import android.widget.*
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.core.*
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.concurrent.Executors
+          import kotlin.math.hypot
+          import kotlin.math.roundToInt
+
+          @SuppressLint("MissingPermission")
+          class MainActivity : ComponentActivity() {
+              private var hid: BluetoothHidDevice? = null
+              @Volatile private var tv: BluetoothDevice? = null
+              private lateinit var status: TextView
+              private lateinit var preview: PreviewView
+              private var tracker: HandLandmarker? = null
+              private val worker = Executors.newSingleThreadExecutor()
+              private var lastX = 0f
+              private var lastY = 0f
+              private var tracking = false
+              private var pinched = false
+              private var scrollSum = 0f
+              private val speed = 1800f
+
+              private val permissions = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()) { start() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.fitsSystemWindows = true
+                  status = TextView(this)
+                  status.textSize = 18f
+                  status.text = "Starting..."
+                  root.addView(status)
+                  button(root, "1. Make visible to TV") {
+                      startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
+                  }
+                  button(root, "2. Connect to paired TV") { chooseTv() }
+                  button(root, "Back (right click)") { click(2) }
+                  preview = PreviewView(this)
+                  root.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+
+                  val needed = mutableListOf(Manifest.permission.CAMERA)
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+                      needed.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                  }
+                  permissions.launch(needed.toTypedArray())
+              }
+
+              private fun button(root: LinearLayout, label: String, action: () -> Unit) {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnClickListener {
+                      try { action() } catch (e: Exception) { show("Error: " + e.message) }
+                  }
+                  root.addView(b)
+              }
+
+              private fun show(message: String) = runOnUiThread { status.text = message }
+
+              private fun adapter() = getSystemService(BluetoothManager::class.java).adapter
+
+              private fun start() {
+                  if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
+                  try {
+                      if (!adapter().isEnabled) {
+                          show("Turn Bluetooth on, then reopen the app")
+                          return
+                      }
+                      startBluetooth()
+                  } catch (e: Exception) { show("Bluetooth error: " + e.message) }
+              }
+
+              private fun startBluetooth() {
+                  adapter().getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+                      override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                          hid = proxy as BluetoothHidDevice
+                          val descriptor = intArrayOf(
+                              0x05,0x01,0x09,0x02,0xA1,0x01,0x09,0x01,0xA1,0x00,
+                              0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,
+                              0x95,0x03,0x75,0x01,0x81,0x02,0x95,0x01,0x75,0x05,0x81,0x03,
+                              0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7F,
+                              0x75,0x08,0x95,0x03,0x81,0x06,0xC0,0xC0
+                          ).map { it.toByte() }.toByteArray()
+                          val sdp = BluetoothHidDeviceAppSdpSettings(
+                              "Hand Mouse", "Gesture mouse", "Me",
+                              BluetoothHidDevice.SUBCLASS1_MOUSE, descriptor)
+                          hid?.registerApp(sdp, null, null, mainExecutor, callback)
+                      }
+                      override fun onServiceDisconnected(profile: Int) { hid = null }
+                  }, BluetoothProfile.HID_DEVICE)
+              }
+
+              private val callback = object : BluetoothHidDevice.Callback() {
+                  override fun onAppStatusChanged(device: BluetoothDevice?, registered: Boolean) {
+                      show(if (registered) "Mouse ready. Pair or connect your TV."
+                           else "Mouse not registered")
+                  }
+                  override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
+                      if (state == BluetoothProfile.STATE_CONNECTED) {
+                          tv = device
+                          show("Connected: " + device.name)
+                      } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                          tv = null
+                          show("Disconnected")
+                      }
+                  }
+              }
+
+              private fun chooseTv() {
+                  val devices = adapter().bondedDevices.toList()
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose your TV")
+                      .setItems(devices.map { it.name ?: it.address }.toTypedArray()) { _, i ->
+                          if (hid?.connect(devices[i]) != true) show("Could not connect")
+                      }.show()
+              }
+
+              private fun send(buttons: Int, dx: Int, dy: Int, wheel: Int) {
+                  val device = tv ?: return
+                  hid?.sendReport(device, 0, byteArrayOf(
+                      buttons.toByte(), dx.coerceIn(-127, 127).toByte(),
+                      dy.coerceIn(-127, 127).toByte(), wheel.toByte()))
+              }
+
+              private fun click(button: Int) {
+                  send(button, 0, 0, 0)
+                  Handler(Looper.getMainLooper()).postDelayed({ send(0, 0, 0, 0) }, 60)
+              }
+
+              private fun startCamera() {
+                  val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build()
+                  tracker = HandLandmarker.createFromOptions(this,
+                      HandLandmarker.HandLandmarkerOptions.builder()
+                          .setBaseOptions(base)
+                          .setRunningMode(RunningMode.VIDEO)
+                          .setNumHands(1)
+                          .build())
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val view = Preview.Builder().build()
+                      view.setSurfaceProvider(preview.surfaceProvider)
+                      val analysis = ImageAnalysis.Builder()
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .build()
+                      analysis.setAnalyzer(worker) { frame -> analyze(frame) }
+                      provider.unbindAll()
+                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, view, analysis)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun analyze(frame: ImageProxy) {
+                  val raw = frame.toBitmap()
+                  val turn = Matrix()
+                  turn.postRotate(frame.imageInfo.rotationDegrees.toFloat())
+                  frame.close()
+                  val image = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, turn, true)
+                  val result = tracker?.detectForVideo(
+                      BitmapImageBuilder(image).build(), SystemClock.uptimeMillis()) ?: return
+                  val hand = result.landmarks().firstOrNull()
+                  if (hand == null) {
+                      tracking = false
+                      if (pinched) { pinched = false; send(0, 0, 0, 0) }
+                      return
+                  }
+                  handle(hand, image.width.toFloat() / image.height)
+              }
+
+              private fun handle(p: List<NormalizedLandmark>, ratio: Float) {
+                  fun dist(a: Int, b: Int) = hypot((p[a].x() - p[b].x()) * ratio, p[a].y() - p[b].y())
+                  fun up(tip: Int) = dist(tip, 0) > dist(tip - 2, 0) * 1.15f
+
+                  val pinch = dist(4, 8) / dist(0, 9)
+                  if (!pinched && pinch < 0.3f) pinched = true
+                  else if (pinched && pinch > 0.5f) { pinched = false; send(0, 0, 0, 0) }
+
+                  val x = p[5].x() * ratio
+                  val y = p[5].y()
+                  val moveX = if (tracking) -(x - lastX) else 0f
+                  val moveY = if (tracking) y - lastY else 0f
+                  lastX = x
+                  lastY = y
+                  tracking = true
+
+                  val open = !pinched && up(8) && up(12) && up(16) && up(20)
+                  val scroll = !pinched && up(8) && up(12) && !up(16) && !up(20)
+                  if (open) return
+                  if (scroll) {
+                      scrollSum += -moveY * 40f
+                      val steps = scrollSum.toInt()
+                      scrollSum -= steps
+                      if (steps != 0) send(0, 0, 0, steps.coerceIn(-5, 5))
+                      return
+                  }
+                  send(if (pinched) 1 else 0,
+                      (moveX * speed).roundToInt(), (moveY * speed).roundToInt(), 0)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  hid?.unregisterApp()
+                  worker.shutdown()
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HandMouse
+          path: app/build/outputs/apk/debug/app-debug.apk
